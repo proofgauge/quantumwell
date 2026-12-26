@@ -21,6 +21,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>quantumwell studio - 2D Schrodinger Wavepacket Simulator</title>
 <style>
+:root { color-scheme: dark; }
   :root {
     --bg: #060810; --panel: #0d1220; --border: #23304a;
     --text: #e8eefa; --muted: #8c9ebe; --accent: #50dcff; --amber: #ffb85c;

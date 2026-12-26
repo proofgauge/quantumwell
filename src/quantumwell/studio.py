@@ -65,6 +65,16 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   #frame { width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #04060c; }
   .status { font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; }
   .hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
+
+@media (max-width: 1100px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  main > *, label, input, select { min-width: 0; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(138px, 100%), 1fr)); }
+  .card { overflow-wrap: anywhere; }
+  .row { flex-wrap: wrap; }
+  .controls, .viewport { padding: 12px; }
+}
 </style>
 </head>
 <body>

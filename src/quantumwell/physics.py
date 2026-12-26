@@ -13,6 +13,7 @@ outgoing probability is collected instead of wrapping around.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -36,6 +37,11 @@ class Grid:
     K2: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.nx < 1 or self.ny < 1 or not (
+            self.x_min < self.x_max and self.y_min < self.y_max
+            and np.isfinite([self.x_min, self.x_max, self.y_min, self.y_max]).all()
+        ):
+            raise ValueError("Grid dimensions must be positive and bounds finite and ordered")
         self.dx = (self.x_max - self.x_min) / self.nx
         self.dy = (self.y_max - self.y_min) / self.ny
         self.x = self.x_min + self.dx * np.arange(self.nx)
@@ -64,6 +70,15 @@ def gaussian_packet(
 ) -> np.ndarray:
     """Normalised Gaussian wavepacket with carrier momentum (kx0, ky0)."""
     sy = sigma if sigma_y is None else sigma_y
+    if not np.isfinite([x0, y0, sigma, sy, kx0, ky0]).all() or min(sigma, sy) <= 0:
+        raise ValueError("Packet parameters must be finite and widths positive")
+    for axis, carrier, spacing in (("x", kx0, grid.dx), ("y", ky0, grid.dy)):
+        nyquist = math.pi / spacing
+        if abs(carrier) >= nyquist:
+            raise ValueError(
+                f"Carrier along {axis} is aliased. Use |k{axis}0| < {nyquist:.8g} "
+                f"(Nyquist bound) or refine the grid"
+            )
     env = np.exp(-((grid.X - x0) ** 2) / (4.0 * sigma**2) - ((grid.Y - y0) ** 2) / (4.0 * sy**2))
     psi = env * np.exp(1j * (kx0 * (grid.X - x0) + ky0 * (grid.Y - y0)))
     return normalize(psi, grid)
@@ -71,7 +86,9 @@ def gaussian_packet(
 
 def normalize(psi: np.ndarray, grid: Grid) -> np.ndarray:
     n = np.sqrt(np.sum(np.abs(psi) ** 2) * grid.area)
-    return psi / n if n > 0 else psi
+    if not np.isfinite(n) or n <= 0:
+        raise ValueError("The packet must have a finite nonzero norm on this grid")
+    return psi / n
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +170,8 @@ def _segment_distance(grid: Grid, p0: tuple[float, float], p1: tuple[float, floa
     bx, by = p1
     vx, vy = bx - ax, by - ay
     L2 = vx * vx + vy * vy
+    if L2 == 0:
+        return np.hypot(grid.X - ax, grid.Y - ay)
     t = np.clip(((grid.X - ax) * vx + (grid.Y - ay) * vy) / L2, 0.0, 1.0)
     return np.hypot(grid.X - (ax + t * vx), grid.Y - (ay + t * vy))
 
@@ -194,19 +213,28 @@ def absorbing_layer(
 class Observables:
     time: float
     norm: float
-    x_mean: float
-    y_mean: float
-    dx: float
-    dy: float
-    kinetic: float
-    potential: float
-    energy: float
+    x_mean: float | None
+    y_mean: float | None
+    dx: float | None
+    dy: float | None
+    kinetic: float | None
+    potential: float | None
+    energy: float | None
     absorbed: float
     transmission: float
     reflection: float
+    initial_norm: float
+    split_x: float | None
 
-    def as_dict(self) -> dict[str, float]:
-        return {k: float(v) for k, v in self.__dict__.items()}
+    def as_dict(self) -> dict[str, float | None]:
+        total = self.norm + self.absorbed
+        return {
+            **vars(self),
+            "norm_plus_absorbed": total,
+            "probability_error": total - self.initial_norm,
+            "right_probability": self.transmission if self.split_x is not None else None,
+            "left_probability": self.reflection if self.split_x is not None else None,
+        }
 
 
 class Schrodinger2D:
@@ -222,46 +250,66 @@ class Schrodinger2D:
         split_x: float | None = None,
     ) -> None:
         self.grid = grid
-        self.V = np.asarray(potential, dtype=float)
+        def real_field(a: np.ndarray, name: str) -> np.ndarray:
+            if np.iscomplexobj(a) or not np.isfinite(a).all():
+                raise ValueError(f"{name} must be real and finite")
+            return np.broadcast_to(np.asarray(a, dtype=float), grid.shape).copy()
+
+        self.V = real_field(potential, "potential")
         self.psi = np.asarray(psi0, dtype=complex).copy()
+        if self.psi.shape != grid.shape:
+            raise ValueError("Initial wavefunction must match the grid")
+        self.initial_norm = self.norm()
+        if not 0 < self.initial_norm < math.inf:
+            raise ValueError("Initial norm must be positive and finite")
         self.dt = float(dt)
-        self.W = np.zeros(grid.shape) if absorber is None else np.asarray(absorber, float)
+        self.W = np.zeros(grid.shape) if absorber is None else real_field(absorber, "absorber")
+        if np.any(self.W < 0):
+            raise ValueError("The absorber must be nonnegative")
+        if split_x is not None and not math.isfinite(split_x):
+            raise ValueError("The probability split position must be finite")
         self.split_x = split_x
-        self.time = 0.0
-        self.steps = 0
-        self.absorbed_left = 0.0
-        self.absorbed_right = 0.0
-        self._V_half = np.exp(-0.5j * self.V * self.dt / HBAR)
-        self._abs_half = np.exp(-0.5 * self.W * self.dt / HBAR)
-        self._K_full = np.exp(-1j * HBAR * grid.K2 * self.dt / (2.0 * MASS))
+        self._cut = 0 if split_x is None else int(np.searchsorted(grid.x, split_x))
+        self.time = self._extra_time = 0.0
+        self.steps = self._regular_steps = 0
+        self._regular = self._operators(self.dt)
         self.absorbed_field = np.zeros(grid.shape)
 
-    def _record_loss(self, before: np.ndarray, after: np.ndarray) -> None:
-        """Accumulate probability removed by the absorber, attributed by side."""
-        g = self.grid
-        lost = (np.abs(before) ** 2 - np.abs(after) ** 2) * g.area
-        self.absorbed_field += lost
-        if self.split_x is None:
-            self.absorbed_right += float(lost.sum())
-        else:
-            left = self.split_x > g.X
-            self.absorbed_left += float(lost[left].sum())
-            self.absorbed_right += float(lost[~left].sum())
+    def _operators(self, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("Time step must be positive and finite")
+        half = np.exp((-1j * self.V - self.W) * (dt / (2 * HBAR)))
+        kinetic = np.exp(-1j * HBAR * self.grid.K2 * dt / (2 * MASS))
+        # A half step multiplies density by exp(-W dt/hbar). Exclude phase roundoff.
+        loss = -np.expm1(-self.W * dt / HBAR) * self.grid.area if self.W.any() else None
+        return half, kinetic, loss
 
-    def step(self, n: int = 1) -> None:
-        vh = self._V_half * self._abs_half
+    @property
+    def absorbed_left(self) -> float:
+        return float(self.absorbed_field[:, :self._cut].sum())
+
+    @property
+    def absorbed_right(self) -> float:
+        return float(self.absorbed_field[:, self._cut:].sum())
+
+    def step(self, n: int = 1, *, dt: float | None = None) -> None:
+        """Take n steps. A temporary step size leaves the regular propagator intact."""
+        if not isinstance(n, (int, np.integer)) or n < 0:
+            raise ValueError("Step count must be a nonnegative integer")
+        half, kinetic, loss = self._regular if dt is None else self._operators(dt)
         for _ in range(n):
-            psi = vh * self.psi
-            if self.W.any():
-                self._record_loss(self.psi, psi)
-            psi = np.fft.ifft2(self._K_full * np.fft.fft2(psi))
-            nxt = vh * psi
-            if self.W.any():
-                self._record_loss(psi, nxt)
-            psi = nxt
-            self.psi = psi
-            self.steps += 1
-        self.time = self.steps * self.dt
+            if loss is not None:
+                self.absorbed_field += self.probability() * loss
+            psi = np.fft.ifft2(kinetic * np.fft.fft2(half * self.psi))
+            if loss is not None:
+                self.absorbed_field += np.abs(psi) ** 2 * loss
+            self.psi = half * psi
+        self.steps += n
+        if dt is None:
+            self._regular_steps += n
+        else:
+            self._extra_time += n * dt
+        self.time = self._regular_steps * self.dt + self._extra_time
 
     def probability(self) -> np.ndarray:
         return np.abs(self.psi) ** 2
@@ -270,55 +318,53 @@ class Schrodinger2D:
         return float(np.sum(self.probability()) * self.grid.area)
 
     def side_probabilities(self) -> tuple[float, float]:
-        """(reflection, transmission) including probability absorbed on each side."""
-        g = self.grid
-        p = self.probability() * g.area
+        """Finite-time left and right weights including losses on each side."""
         if self.split_x is None:
             return 0.0, 0.0
-        left = self.split_x > g.X
-        R = float(p[left].sum()) + self.absorbed_left
-        T = float(p[~left].sum()) + self.absorbed_right
-        return R, T
+        p = self.probability() * self.grid.area + self.absorbed_field
+        return float(p[:, :self._cut].sum()), float(p[:, self._cut:].sum())
 
     def observables(self) -> Observables:
         g = self.grid
         p = self.probability()
         norm = float(p.sum() * g.area)
-        w = p / max(p.sum(), 1e-300)
-        xm = float((w * g.X).sum())
-        ym = float((w * g.Y).sum())
-        dx = float(np.sqrt(max((w * (g.X - xm) ** 2).sum(), 0.0)))
-        dy = float(np.sqrt(max((w * (g.Y - ym) ** 2).sum(), 0.0)))
-        psi_k = np.fft.fft2(self.psi)
-        pk = np.abs(psi_k) ** 2
-        kinetic = float((pk * HBAR**2 * g.K2 / (2 * MASS)).sum() / pk.sum())
-        potential = float((p * self.V).sum() / p.sum())
-        R, T = self.side_probabilities()
-        absorbed = self.absorbed_left + self.absorbed_right
+        xm = ym = dx = dy = kinetic = potential = energy = None
+        if norm > 0:
+            w = p / p.sum()
+            xm = float((w * g.X).sum())
+            ym = float((w * g.Y).sum())
+            dx = float(np.sqrt((w * (g.X - xm) ** 2).sum()))
+            dy = float(np.sqrt((w * (g.Y - ym) ** 2).sum()))
+            pk = np.abs(np.fft.fft2(self.psi)) ** 2
+            kinetic = float((pk * HBAR**2 * g.K2 / (2 * MASS)).sum() / pk.sum())
+            potential = float((w * self.V).sum())
+            energy = kinetic + potential
+        left, right = self.side_probabilities()
         return Observables(
-            time=self.time,
-            norm=norm,
-            x_mean=xm,
-            y_mean=ym,
-            dx=dx,
-            dy=dy,
-            kinetic=kinetic,
-            potential=potential,
-            energy=kinetic + potential,
-            absorbed=absorbed,
-            transmission=T,
-            reflection=R,
+            time=self.time, norm=norm, x_mean=xm, y_mean=ym, dx=dx, dy=dy,
+            kinetic=kinetic, potential=potential, energy=energy,
+            absorbed=float(self.absorbed_field.sum()),
+            transmission=right, reflection=left,
+            initial_norm=self.initial_norm, split_x=self.split_x,
         )
 
 
 def transmission_coefficient_1d(energy: float, v0: float, width: float) -> float:
-    """Analytic rectangular-barrier transmission for a plane wave (hbar = m = 1)."""
+    """Plane-wave transmission through an ideal sharp rectangular barrier."""
+    if not all(map(math.isfinite, (energy, v0, width))) or width < 0:
+        raise ValueError("Use finite inputs and a nonnegative barrier width")
     if energy <= 0:
         return 0.0
-    if abs(energy - v0) < 1e-12:
-        return 1.0 / (1.0 + v0 * width**2 / 4.0)
-    if energy < v0:
-        kappa = np.sqrt(2 * MASS * (v0 - energy)) / HBAR
-        return float(1.0 / (1.0 + v0**2 * np.sinh(kappa * width) ** 2 / (4 * energy * (v0 - energy))))
-    k2 = np.sqrt(2 * MASS * (energy - v0)) / HBAR
-    return float(1.0 / (1.0 + v0**2 * np.sin(k2 * width) ** 2 / (4 * energy * (energy - v0))))
+    if width == 0 or v0 == 0:
+        return 1.0
+    # Factor out q so both sides have the same continuous limit at E = V0.
+    q = math.sqrt(2 * MASS * abs(energy - v0)) * width / HBAR
+    a = abs(v0) * width / HBAR * math.sqrt(MASS / (2 * energy))
+    if energy < v0 and q > 20:
+        # sinh(q) = exp(q)/2 within double precision here. Avoid overflow.
+        log_ratio = math.log(a) + q - math.log(2 * q)
+        r = math.exp(-2 * abs(log_ratio))
+        return (r if log_ratio >= 0 else 1.0) / (1.0 + r)
+    factor = math.sinh if energy < v0 else math.sin
+    ratio = 1.0 if q == 0 else factor(q) / q
+    return (1.0 / math.hypot(1.0, a * ratio)) ** 2

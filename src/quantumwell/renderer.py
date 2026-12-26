@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from quantumwell import _gif
+from quantumwell.physics import Schrodinger2D
 from quantumwell.presets import PRESETS, Preset, build_simulation, get_preset
 
 _SANS = [
@@ -87,11 +91,35 @@ def domain_colour(psi: np.ndarray, V: np.ndarray, ref: float | None = None, gamm
 @dataclass
 class Run:
     preset: Preset
-    sim: object
+    sim: Schrodinger2D
     frames: list[tuple[float, np.ndarray]] = field(default_factory=list)
     detector: np.ndarray | None = None
     trail: list[tuple[float, float]] = field(default_factory=list)
     ref: float | None = None
+
+    def sampling(self) -> dict:
+        """Reproduce the grid and packet. Estimate spectral loss before sampling."""
+        grid = self.sim.grid
+        packet = self.sim.packet
+        # The continuum Gaussian has momentum standard deviation 1/(2 sigma).
+        # Integrate the two tails analytically on each independent axis.
+        bounds = {}
+        tails = []
+        for axis, spacing in (("x", grid.dx), ("y", grid.dy)):
+            limit = math.pi / spacing
+            bounds[axis] = limit
+            carrier = packet.get(f"k{axis}0", 0.0)
+            sigma = packet.get("sigma_y", packet["sigma"]) if axis == "y" else packet["sigma"]
+            tails.append(sum(
+                0.5 * math.erfc(math.sqrt(2) * sigma * (limit + sign * carrier))
+                for sign in (-1, 1)
+            ))
+        return {
+            "grid": dict(self.preset.grid), "dx": grid.dx, "dy": grid.dy,
+            "packet": dict(packet), "parameters": dict(self.sim.params),
+            "nyquist": bounds,
+            "initial_spectral_tail": tails[0] + tails[1] - tails[0] * tails[1],
+        }
 
 
 def simulate(
@@ -103,68 +131,94 @@ def simulate(
     slit_spacing: float | None = None,
     sigma: float | None = None,
     dt: float | None = None,
+    on_frame: Callable[[Run], None] | None = None,
+    retain_frames: bool = True,
 ) -> Run:
-    """Propagate a preset; optionally capture frames and accumulate the detector screen."""
+    """Sample the evolving state. A callback consumes each live frame instead of storing it."""
     p = get_preset(preset) if isinstance(preset, str) else preset
-    sim = build_simulation(p, k0=k0, v0=v0, slit_spacing=slit_spacing, sigma=sigma, dt=dt)
     t_end = p.snapshot if until is None else until
+    if not math.isfinite(t_end) or t_end < 0:
+        raise ValueError("Evolution time must be finite and nonnegative")
+    if not isinstance(capture, (int, np.integer)) or capture < 0:
+        raise ValueError("Capture count must be nonnegative")
+    sim = build_simulation(p, k0=k0, v0=v0, slit_spacing=slit_spacing, sigma=sigma, dt=dt)
     run = Run(preset=p, sim=sim)
     g = sim.grid
-    det_cols = None
     if p.detector_x is not None:
+        cols = np.abs(g.x - p.detector_x) < 0.35
+        if not cols.any():
+            raise ValueError("No grid point lies in the detector strip")
+
+        def strip_density() -> np.ndarray:
+            return (np.abs(sim.psi[:, cols]) ** 2).sum(axis=1) * g.dx
+
         run.detector = np.zeros(g.ny)
-        det_cols = np.abs(g.x - p.detector_x) < 0.35
-    n_total = max(1, int(round(t_end / sim.dt)))
-    per = max(1, n_total // capture) if capture > 0 else n_total
-    done = 0
-    if capture > 0:
-        run.frames.append((0.0, sim.psi.copy()))
-    while done < n_total:
-        n = min(per, n_total - done)
-        sim.step(n)
-        done += n
-        if det_cols is not None and run.detector is not None:
-            run.detector += np.abs(sim.psi)[:, det_cols].mean(axis=1) * n * sim.dt
-        if p.trail:
-            o = sim.observables()
-            run.trail.append((o.x_mean, o.y_mean))
-        if capture > 0 and len(run.frames) < capture:
-            run.frames.append((sim.time, sim.psi.copy()))
-    run.ref = float(np.percentile(np.abs(sim.psi) ** 2, 99.75))
+        previous = strip_density()
+    steps = t_end / sim.dt
+    if not math.isfinite(steps):
+        raise ValueError("Requested step count is too large")
+    nearest = round(steps)
+    if math.isclose(steps, nearest, rel_tol=1e-14):
+        full, tail = nearest, 0.0
+    else:
+        full = math.floor(steps)
+        tail = t_end - full * sim.dt
+    total = full + int(tail > 0)
+    samples = {total} if capture == 1 else set(
+        np.rint(np.linspace(0, total, min(capture, total + 1))).astype(int)
+    )
+    if on_frame is not None:
+        run.ref = float(np.percentile(sim.probability(), 99.75))
+    for index in range(total + 1):
+        if index:
+            delta = tail if index > full else sim.dt
+            sim.step(dt=tail if index > full else None)
+            if run.detector is not None:
+                current = strip_density()
+                run.detector += (previous + current) * (0.5 * delta)
+                previous = current
+        if index in samples:
+            if p.trail:
+                o = sim.observables()
+                if o.x_mean is not None and o.y_mean is not None:
+                    run.trail.append((o.x_mean, o.y_mean))
+            if on_frame is not None:
+                on_frame(run)
+            elif retain_frames:
+                run.frames.append((sim.time, sim.psi.copy()))
+    run.ref = float(np.percentile(sim.probability(), 99.75))
     return run
 
 
 def hud_lines(run: Run) -> list[tuple[str, str]]:
-    sim = run.sim
-    o = sim.observables()  # type: ignore[attr-defined]
-    p = run.preset
+    o = run.sim.observables()
     lines = [
-        ("t", f"{o.time:.2f}"),
-        ("INT |psi|^2", f"{o.norm + o.absorbed:.6f}" if p.absorber else f"{o.norm:.10f}"),
-        ("<E> = <T>+<V>", f"{o.energy:.3f}"),
-        ("<x>, <y>", f"{o.x_mean:+.2f}, {o.y_mean:+.2f}"),
-        ("Dx, Dy", f"{o.dx:.2f}, {o.dy:.2f}"),
+        ("t", f"{o.time:.5g}"),
+        ("INT |psi|^2", f"{o.norm:.6f}"),
+        ("<E> live", f"{o.energy:.3f}" if o.energy is not None else "-"),
+        ("<x>, <y>", f"{o.x_mean:+.2f}, {o.y_mean:+.2f}" if o.norm else "-"),
+        ("Dx, Dy", f"{o.dx:.2f}, {o.dy:.2f}" if o.norm else "-"),
     ]
-    if p.split is not None:
-        lines.insert(2, ("T / R", f"{o.transmission:.3f} / {o.reflection:.3f}"))
-    elif p.absorber:
-        lines.insert(2, ("in domain", f"{o.norm:.3f}"))
+    if run.preset.absorber:
+        lines.insert(2, ("absorbed", f"{o.absorbed:.6f}"))
+    if o.split_x is not None:
+        lines[-1] = ("right / left", f"{o.transmission:.3f} / {o.reflection:.3f}")
     return lines
 
 
 def _draw_histogram(draw: ImageDraw.ImageDraw, run: Run, box: tuple[int, int, int, int], s: float) -> None:
     x0, y0, x1, y1 = box
     sim = run.sim
-    g = sim.grid  # type: ignore[attr-defined]
+    g = sim.grid
     p = run.preset
     draw.rectangle(box, fill=PANEL, outline=(40, 52, 80))
     f = font(max(8, int(11 * s)), mono=True)
-    if p.detector_x is not None and run.detector is not None and run.detector.max() > 0:
-        vals = run.detector / run.detector.max()
-        label = "screen I(y)"
+    if p.detector_x is not None and run.detector is not None:
+        vals = run.detector / max(run.detector.max(), 1e-300)
+        label = "dwell D(y)"
         vertical = True
     else:
-        prof = (np.abs(sim.psi) ** 2).sum(axis=0)  # type: ignore[attr-defined]
+        prof = (np.abs(sim.psi) ** 2).sum(axis=0)
         vals = prof / max(prof.max(), 1e-300)
         label = "marginal P(x)"
         vertical = False
@@ -209,12 +263,12 @@ def render_frame(
     side = int(width * 0.18)
     fx0, fy0 = int(10 * s), header
     fx1, fy1 = width - side - int(16 * s), height - footer
-    field = domain_colour(sim.psi if psi is None else psi, sim.V, ref=run.ref)  # type: ignore[attr-defined]
+    field = domain_colour(sim.psi if psi is None else psi, sim.V, ref=run.ref)
     fim = Image.fromarray(field).resize((fx1 - fx0, fy1 - fy0), Image.Resampling.LANCZOS)
     img.paste(fim, (fx0, fy0))
     draw.rectangle([fx0, fy0, fx1 - 1, fy1 - 1], outline=(40, 52, 80))
 
-    g = sim.grid  # type: ignore[attr-defined]
+    g = sim.grid
     if run.trail:
         pts = [
             (
@@ -257,12 +311,12 @@ def render_frame(
     for i, (k, v) in enumerate(lines):
         x = int(10 * s + i * cw)
         draw.text((x, yb), k, fill=MUTED, font=fm)
-        draw.text((x, yb + int(16 * s)), v, fill=AMBER if k == "T / R" else ACCENT, font=fv)
+        draw.text((x, yb + int(16 * s)), v, fill=AMBER if k == "right / left" else ACCENT, font=fv)
     return img
 
 
 def render_preset_frame(preset: str, width: int = 960, height: int = 540, **kw: float) -> Image.Image:
-    run = simulate(preset, capture=24 if get_preset(preset).trail else 0, **kw)
+    run = simulate(preset, capture=24 if get_preset(preset).trail else 0, retain_frames=False, **kw)
     return render_frame(run, width, height)
 
 
@@ -270,7 +324,7 @@ def render_proof_sheet(path: str | Path, tile_w: int = 800, tile_h: int = 450) -
     sheet = Image.new("RGB", (tile_w * 3 + 8, tile_h * 2 + 8), (3, 4, 9))
     hud: dict[str, list[tuple[str, str]]] = {}
     for i, key in enumerate(PRESETS):
-        run = simulate(key, capture=24 if PRESETS[key].trail else 0)
+        run = simulate(key, capture=24 if PRESETS[key].trail else 0, retain_frames=False)
         tile = render_frame(run, tile_w, tile_h)
         hud[key] = hud_lines(run)
         sheet.paste(tile, (4 + (i % 3) * tile_w, 4 + (i // 3) * tile_h))
@@ -284,30 +338,16 @@ def render_demo_gif(
     path: str | Path, frames: int = 60, fps: int = 10, width: int = 480, height: int = 270
 ) -> Path:
     """Double-slit diffraction followed by barrier tunneling, 480x270."""
+    _gif.validate(frames, fps)
     seq: list[Image.Image] = []
+    if frames < 2:
+        raise ValueError("Use at least two frames and a positive frame rate")
+
+    def append_frame(run: Run) -> None:
+        seq.append(render_frame(run, width, height, compact=True))
+
     half = frames // 2
     for key, count in (("double-slit", half), ("quantum-tunneling", frames - half)):
-        p = PRESETS[key]
-        run = simulate(key, until=p.duration, capture=count + 1)
-        run.ref = max(float(np.percentile(np.abs(f) ** 2, 99.75)) for _, f in run.frames[1:]) * 0.9
-        det_full = None if run.detector is None else run.detector.copy()
-        snaps = run.frames[:count]
-        for j, (t, psi) in enumerate(snaps):
-            run.sim.psi = psi  # type: ignore[attr-defined]
-            run.sim.time = t  # type: ignore[attr-defined]
-            run.sim.steps = int(round(t / run.sim.dt))  # type: ignore[attr-defined]
-            if det_full is not None:
-                run.detector = det_full * (j + 1) / max(1, len(snaps))
-            seq.append(render_frame(run, width, height, compact=True))
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+        simulate(key, until=PRESETS[key].duration, capture=count, on_frame=append_frame)
     pal = [im.quantize(colors=160, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in seq]
-    pal[0].save(
-        out,
-        save_all=True,
-        append_images=pal[1:],
-        duration=int(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
-    return out
+    return _gif.save(path, pal, fps)

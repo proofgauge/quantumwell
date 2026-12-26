@@ -35,7 +35,7 @@ class Preset:
     duration: float
     snapshot: float
     absorber: bool = True
-    split: tuple[str, float] | None = None  # ("wall", x) side split for T/R
+    split: tuple[str, float] | None = None  # ("wall", x) finite-time side split
     detector_x: float | None = None
     histogram: str = "detector"  # detector | marginal-y
     trail: bool = False
@@ -101,21 +101,21 @@ PRESETS: dict[str, Preset] = {
     "double-slit": Preset(
         key="double-slit",
         title="Double-Slit Interference",
-        subtitle="Gaussian packet diffracts through twin slits; fringes on detector screen",
+        subtitle="Twin slits and time-integrated probability in the screen strip",
         grid={"nx": 384, "ny": 288, "x_min": -20.0, "x_max": 20.0, "y_min": -15.0, "y_max": 15.0},
         packet={"x0": -12.0, "y0": 0.0, "sigma": 2.2, "kx0": 6.0, "ky0": 0.0},
         potential=_double_slit,
         params={"wall_x": -4.0, "slit_width": 1.1, "slit_spacing": 4.0, "v0": 300.0},
         dt=0.003,
-        duration=3.6,
-        snapshot=3.2,
+        duration=5.0,
+        snapshot=4.6,
         detector_x=13.0,
         trail=False,
     ),
     "quantum-tunneling": Preset(
         key="quantum-tunneling",
-        title="Quantum Tunneling  (V0 > E)",
-        subtitle="Partial reflection plus evanescent transmission through a classically forbidden barrier",
+        title="Quantum Barrier Scattering",
+        subtitle="Finite-time right and left probabilities include absorption on each side",
         grid={"nx": 384, "ny": 192, "x_min": -24.0, "x_max": 24.0, "y_min": -12.0, "y_max": 12.0},
         packet={"x0": -12.0, "y0": 0.0, "sigma": 2.6, "kx0": 4.0, "ky0": 0.0},
         potential=_tunneling,
@@ -141,10 +141,10 @@ PRESETS: dict[str, Preset] = {
     ),
     "harmonic-coherent": Preset(
         key="harmonic-coherent",
-        title="Anisotropic Harmonic Coherent State",
-        subtitle="Displaced coherent packet orbits a 2D trap (wx : wy = 1 : 1.5) leaving Lissajous phase ripples",
+        title="Anisotropic Harmonic Trap",
+        subtitle="Displaced packet in a 2D trap (wx : wy = 1 : 1.5)",
         grid={"nx": 288, "ny": 288, "x_min": -12.0, "x_max": 12.0, "y_min": -12.0, "y_max": 12.0},
-        packet={"x0": -5.0, "y0": 0.0, "sigma": 1.0, "kx0": 0.0, "ky0": 4.5},
+        packet={"x0": -5.0, "y0": 0.0, "sigma": 1 / np.sqrt(2), "sigma_y": 1 / np.sqrt(3), "kx0": 0.0, "ky0": 4.5},
         potential=_harmonic,
         params={"omega_x": 1.0, "omega_y": 1.5},
         dt=0.004,
@@ -202,8 +202,16 @@ def build_simulation(
 ) -> Schrodinger2D:
     """Instantiate a solver for a preset with optional studio overrides."""
     p = get_preset(preset) if isinstance(preset, str) else preset
-    grid = Grid(**p.grid)
     params = dict(p.params)
+    if v0 is not None and not {"v0", "depth"}.intersection(params):
+        raise ValueError(f"{p.key} has no adjustable wall height or guide depth")
+    if slit_spacing is not None and not {"slit_spacing", "arm"}.intersection(params):
+        raise ValueError(f"{p.key} has no adjustable slit spacing or arm offset")
+    if any(v is not None and not np.isfinite(v) for v in (k0, v0, slit_spacing, sigma)):
+        raise ValueError("Preset overrides must be finite")
+    if slit_spacing is not None and slit_spacing < 0:
+        raise ValueError("Spacing must be nonnegative")
+    grid = Grid(**p.grid)
     if v0 is not None and "v0" in params:
         params["v0"] = float(v0)
     if v0 is not None and "depth" in params:
@@ -217,12 +225,14 @@ def build_simulation(
         packet["kx0"] = float(k0)
     if sigma is not None:
         packet["sigma"] = float(sigma)
+        packet.pop("sigma_y", None)
     V = p.potential(grid, params)
     psi0 = gaussian_packet(grid, **packet)
     absorber = absorbing_layer(grid) if p.absorber else None
     split_x = p.split[1] if p.split else None
     sim = Schrodinger2D(grid, V, psi0, dt=p.dt if dt is None else dt, absorber=absorber, split_x=split_x)
     sim.preset = p  # type: ignore[attr-defined]
+    sim.packet = packet  # type: ignore[attr-defined]
     sim.params = params  # type: ignore[attr-defined]
     return sim
 

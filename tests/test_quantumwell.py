@@ -217,16 +217,16 @@ def test_render_frame_from_run() -> None:
 
 def test_proof_sheet(tmp_path: Path) -> None:
     out, hud = render_proof_sheet(tmp_path / "sheet.png", tile_w=400, tile_h=225)
-    im = Image.open(out)
-    assert im.size == (400 * 3 + 8, 225 * 2 + 8)
+    with Image.open(out) as im:
+        assert im.size == (400 * 3 + 8, 225 * 2 + 8)
     assert len(hud) == 6
 
 
 def test_demo_gif(tmp_path: Path) -> None:
     out = render_demo_gif(tmp_path / "demo.gif", frames=6)
-    im = Image.open(out)
-    assert im.size == (480, 270)
-    assert im.n_frames == 6
+    with Image.open(out) as im:
+        assert im.size == (480, 270)
+        assert im.n_frames == 6
     assert out.stat().st_size < 8 * 1024 * 1024
 
 
@@ -238,7 +238,8 @@ def test_cli_list(capsys: pytest.CaptureFixture[str]) -> None:
 def test_cli_render_and_measure(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out = tmp_path / "r.png"
     assert cli_main(["render", "quantum-tunneling", "-o", str(out), "--v0", "12", "--width", "480", "--height", "270"]) == 0
-    assert Image.open(out).size == (480, 270)
+    with Image.open(out) as image:
+        assert image.size == (480, 270)
     assert cli_main(["measure", "quantum-tunneling", "--json"]) == 0
     data = json.loads(capsys.readouterr().out.split("Saved")[-1].split("\n", 1)[-1])
     assert 0 < data["transmission"] < 1
@@ -276,10 +277,12 @@ def test_studio_http_server() -> None:
             ).read()
         )
         assert data["observables"]["norm"] == pytest.approx(1.0, abs=1e-9)
-        with pytest.raises(urllib.error.HTTPError):
+        with pytest.raises(urllib.error.HTTPError) as failure:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/api/render?preset=bad")
-        with pytest.raises(urllib.error.HTTPError):
+        failure.value.close()
+        with pytest.raises(urllib.error.HTTPError) as failure:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/missing")
+        failure.value.close()
     finally:
         server.shutdown()
         server.server_close()

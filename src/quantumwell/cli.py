@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--screen requires --json and a preset with a detector")
     try:
         return _run(args)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
 

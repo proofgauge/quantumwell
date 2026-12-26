@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from quantumwell import _gif
 from quantumwell.physics import Schrodinger2D
 from quantumwell.presets import PRESETS, Preset, build_simulation, get_preset
 
@@ -337,8 +338,9 @@ def render_demo_gif(
     path: str | Path, frames: int = 60, fps: int = 10, width: int = 480, height: int = 270
 ) -> Path:
     """Double-slit diffraction followed by barrier tunneling, 480x270."""
+    _gif.validate(frames, fps)
     seq: list[Image.Image] = []
-    if frames < 2 or fps <= 0:
+    if frames < 2:
         raise ValueError("Use at least two frames and a positive frame rate")
 
     def append_frame(run: Run) -> None:
@@ -347,15 +349,5 @@ def render_demo_gif(
     half = frames // 2
     for key, count in (("double-slit", half), ("quantum-tunneling", frames - half)):
         simulate(key, until=PRESETS[key].duration, capture=count, on_frame=append_frame)
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     pal = [im.quantize(colors=160, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in seq]
-    pal[0].save(
-        out,
-        save_all=True,
-        append_images=pal[1:],
-        duration=int(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
-    return out
+    return _gif.save(path, pal, fps)

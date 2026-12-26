@@ -228,6 +228,7 @@ def render_studio_payload(q: dict[str, list[str]]) -> dict[str, Any]:
         p,
         until=until,
         capture=24 if p.trail else 0,
+        retain_frames=False,
         k0=_opt_float(q, "k0"),
         v0=_opt_float(q, "v0"),
         slit_spacing=_opt_float(q, "slit"),
@@ -243,6 +244,7 @@ def render_studio_payload(q: dict[str, list[str]]) -> dict[str, Any]:
         "image_base64": base64.b64encode(buf.getvalue()).decode("ascii"),
         "hud": hud_lines(run),
         "observables": o.as_dict(),
+        "sampling": run.sampling(),
     }
 
 

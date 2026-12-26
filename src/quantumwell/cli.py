@@ -95,7 +95,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "render":
-        run = simulate(args.preset, until=args.time, capture=24, **_kw(args))
+        run = simulate(args.preset, until=args.time, capture=24 if PRESETS[args.preset].trail else 0, retain_frames=False, **_kw(args))
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
         render_frame(run, args.width, args.height).save(out, format="PNG")
@@ -118,8 +118,10 @@ def _run(args: argparse.Namespace) -> int:
                 "dwell_time": float(run.detector.sum() * sim.grid.dy),
             }
         if args.as_json:
+            payload["sampling"] = run.sampling()
             print(json.dumps(payload, indent=2, allow_nan=False))
         else:
+            payload["initial_spectral_tail"] = run.sampling()["initial_spectral_tail"]
             print(f"Preset: {args.preset}")
             for k, v in payload.items():
                 if k not in {"preset", "reflection", "transmission"}:

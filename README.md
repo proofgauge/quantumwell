@@ -44,6 +44,30 @@ $\psi_0 \propto \exp\!\big(-(x-x_0)^2/4\sigma_x^2 - (y-y_0)^2/4\sigma_y^2\big)\,
 probability density $|\psi(x,y)|^2$ through a logarithmic tone map, and the potential $V(x,y)$ is
 overlaid as translucent walls (or equipotential contours for smooth traps).
 
+## Check the initial spatial resolution
+
+```bash
+quantumwell measure quantum-tunneling --time 0 --k0 25 --json
+```
+
+The sampling block records the grid, effective packet and potential inputs.
+Here the grid spacing is 0.125, so the x carrier must satisfy
+`|kx0| < π / 0.125 ≈ 25.133`. Higher carriers alias to another frequency
+and are rejected. The packet also has spectral width. For this deliberately
+under-resolved example, `sampling.initial_spectral_tail` is about 0.245.
+Roughly 24.5% of the ideal Gaussian's momentum probability lies outside the
+grid's Nyquist rectangle. A normalized sampled state can still have this error.
+
+The estimate integrates independent Gaussian momentum densities with standard
+deviations `1/(2 σx)` and `1/(2 σy)`. It describes only the initial continuum
+packet. It cannot detect boundary truncation or frequencies generated later by
+the potential. Refine the spatial grid and compare observables before drawing
+conclusions. Reducing only the timestep leaves the spatial bound unchanged.
+
+For a final still with a trail, use `simulate(..., capture=24, retain_frames=False)`.
+This keeps the sampled positions and avoids retaining the intermediate complex
+wavefunctions. The default Python API retains requested frames as before.
+
 ## Presets
 
 | preset | description |

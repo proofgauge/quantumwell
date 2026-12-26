@@ -96,6 +96,30 @@ class Run:
     trail: list[tuple[float, float]] = field(default_factory=list)
     ref: float | None = None
 
+    def sampling(self) -> dict:
+        """Reproduce the grid and packet. Estimate spectral loss before sampling."""
+        grid = self.sim.grid
+        packet = self.sim.packet
+        # The continuum Gaussian has momentum standard deviation 1/(2 sigma).
+        # Integrate the two tails analytically on each independent axis.
+        bounds = {}
+        tails = []
+        for axis, spacing in (("x", grid.dx), ("y", grid.dy)):
+            limit = math.pi / spacing
+            bounds[axis] = limit
+            carrier = packet.get(f"k{axis}0", 0.0)
+            sigma = packet.get("sigma_y", packet["sigma"]) if axis == "y" else packet["sigma"]
+            tails.append(sum(
+                0.5 * math.erfc(math.sqrt(2) * sigma * (limit + sign * carrier))
+                for sign in (-1, 1)
+            ))
+        return {
+            "grid": dict(self.preset.grid), "dx": grid.dx, "dy": grid.dy,
+            "packet": dict(packet), "parameters": dict(self.sim.params),
+            "nyquist": bounds,
+            "initial_spectral_tail": tails[0] + tails[1] - tails[0] * tails[1],
+        }
+
 
 def simulate(
     preset: Preset | str,
@@ -107,13 +131,14 @@ def simulate(
     sigma: float | None = None,
     dt: float | None = None,
     on_frame: Callable[[Run], None] | None = None,
+    retain_frames: bool = True,
 ) -> Run:
     """Sample the evolving state. A callback consumes each live frame instead of storing it."""
     p = get_preset(preset) if isinstance(preset, str) else preset
     t_end = p.snapshot if until is None else until
     if not math.isfinite(t_end) or t_end < 0:
         raise ValueError("Evolution time must be finite and nonnegative")
-    if capture < 0:
+    if not isinstance(capture, (int, np.integer)) or capture < 0:
         raise ValueError("Capture count must be nonnegative")
     sim = build_simulation(p, k0=k0, v0=v0, slit_spacing=slit_spacing, sigma=sigma, dt=dt)
     run = Run(preset=p, sim=sim)
@@ -156,10 +181,10 @@ def simulate(
                 o = sim.observables()
                 if o.x_mean is not None and o.y_mean is not None:
                     run.trail.append((o.x_mean, o.y_mean))
-            if on_frame is None:
-                run.frames.append((sim.time, sim.psi.copy()))
-            else:
+            if on_frame is not None:
                 on_frame(run)
+            elif retain_frames:
+                run.frames.append((sim.time, sim.psi.copy()))
     run.ref = float(np.percentile(sim.probability(), 99.75))
     return run
 
@@ -290,7 +315,7 @@ def render_frame(
 
 
 def render_preset_frame(preset: str, width: int = 960, height: int = 540, **kw: float) -> Image.Image:
-    run = simulate(preset, capture=24 if get_preset(preset).trail else 0, **kw)
+    run = simulate(preset, capture=24 if get_preset(preset).trail else 0, retain_frames=False, **kw)
     return render_frame(run, width, height)
 
 
@@ -298,7 +323,7 @@ def render_proof_sheet(path: str | Path, tile_w: int = 800, tile_h: int = 450) -
     sheet = Image.new("RGB", (tile_w * 3 + 8, tile_h * 2 + 8), (3, 4, 9))
     hud: dict[str, list[tuple[str, str]]] = {}
     for i, key in enumerate(PRESETS):
-        run = simulate(key, capture=24 if PRESETS[key].trail else 0)
+        run = simulate(key, capture=24 if PRESETS[key].trail else 0, retain_frames=False)
         tile = render_frame(run, tile_w, tile_h)
         hud[key] = hud_lines(run)
         sheet.paste(tile, (4 + (i % 3) * tile_w, 4 + (i // 3) * tile_h))

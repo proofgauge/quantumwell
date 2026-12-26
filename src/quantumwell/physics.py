@@ -72,6 +72,13 @@ def gaussian_packet(
     sy = sigma if sigma_y is None else sigma_y
     if not np.isfinite([x0, y0, sigma, sy, kx0, ky0]).all() or min(sigma, sy) <= 0:
         raise ValueError("Packet parameters must be finite and widths positive")
+    for axis, carrier, spacing in (("x", kx0, grid.dx), ("y", ky0, grid.dy)):
+        nyquist = math.pi / spacing
+        if abs(carrier) >= nyquist:
+            raise ValueError(
+                f"Carrier along {axis} is aliased. Use |k{axis}0| < {nyquist:.8g} "
+                f"(Nyquist bound) or refine the grid"
+            )
     env = np.exp(-((grid.X - x0) ** 2) / (4.0 * sigma**2) - ((grid.Y - y0) ** 2) / (4.0 * sy**2))
     psi = env * np.exp(1j * (kx0 * (grid.X - x0) + ky0 * (grid.Y - y0)))
     return normalize(psi, grid)
@@ -163,6 +170,8 @@ def _segment_distance(grid: Grid, p0: tuple[float, float], p1: tuple[float, floa
     bx, by = p1
     vx, vy = bx - ax, by - ay
     L2 = vx * vx + vy * vy
+    if L2 == 0:
+        return np.hypot(grid.X - ax, grid.Y - ay)
     t = np.clip(((grid.X - ax) * vx + (grid.Y - ay) * vy) / L2, 0.0, 1.0)
     return np.hypot(grid.X - (ax + t * vx), grid.Y - (ay + t * vy))
 
@@ -257,6 +266,8 @@ class Schrodinger2D:
         self.W = np.zeros(grid.shape) if absorber is None else real_field(absorber, "absorber")
         if np.any(self.W < 0):
             raise ValueError("The absorber must be nonnegative")
+        if split_x is not None and not math.isfinite(split_x):
+            raise ValueError("The probability split position must be finite")
         self.split_x = split_x
         self._cut = 0 if split_x is None else int(np.searchsorted(grid.x, split_x))
         self.time = self._extra_time = 0.0

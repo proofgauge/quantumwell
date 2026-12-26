@@ -232,6 +232,7 @@ def build_simulation(
     split_x = p.split[1] if p.split else None
     sim = Schrodinger2D(grid, V, psi0, dt=p.dt if dt is None else dt, absorber=absorber, split_x=split_x)
     sim.preset = p  # type: ignore[attr-defined]
+    sim.packet = packet  # type: ignore[attr-defined]
     sim.params = params  # type: ignore[attr-defined]
     return sim
 

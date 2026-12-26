@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -79,11 +80,11 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       <input id="k0" type="range" min="0" max="9" step="0.1" value="4" />
     </label>
     <label>
-      <span class="row"><span>Barrier / wall height V&#8320;</span><span id="v0Val">preset</span></span>
+      <span class="row"><span>Wall height / guide depth</span><span id="v0Val">preset</span></span>
       <input id="v0" type="range" min="2" max="400" step="1" value="10" />
     </label>
     <label>
-      <span class="row"><span>Slit spacing / arm separation</span><span id="slitVal">preset</span></span>
+      <span class="row"><span>Slit spacing / arm offset</span><span id="slitVal">preset</span></span>
       <input id="slit" type="range" min="2" max="8" step="0.1" value="4" />
     </label>
     <label>
@@ -96,7 +97,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     </label>
     <label>
       <span class="row"><span>Evolution time</span><span id="timeVal">preset</span></span>
-      <input id="time" type="range" min="0.2" max="1.6" step="0.05" value="1" />
+      <input id="time" type="range" min="0" max="1.6" step="0.05" value="1" />
     </label>
     <button id="runBtn">Propagate Wavepacket</button>
     <button id="resetBtn" style="background:#1b2740;color:var(--text)">Reset to Preset</button>
@@ -122,7 +123,7 @@ function syncLabels() {
   ids.forEach(i => {
     const v = Number(el[i].value);
     const txt = (i === "time") ? v.toFixed(2) + " x snapshot" : (i === "dt" ? v.toFixed(4) : v.toFixed(2));
-    document.getElementById(i + "Val").textContent = (touched[i] || i === "dt") ? txt : "preset";
+    document.getElementById(i + "Val").textContent = el[i].disabled ? "n/a" : (touched[i] || i === "dt") ? txt : "preset";
   });
 }
 
@@ -130,6 +131,8 @@ function applyPreset() {
   const p = presetMap[presetsEl.value];
   touched = {};
   if (p) {
+    el.v0.disabled = p.v0 === null;
+    el.slit.disabled = p.slit_spacing === null;
     el.k0.value = p.k0; el.v0.value = p.v0; el.slit.value = p.slit_spacing;
     el.sigma.value = p.sigma; el.dt.value = p.dt; el.time.value = 1;
   }
@@ -154,7 +157,7 @@ async function run() {
     c.innerHTML = '<div class="k"></div><div class="v"></div>';
     c.children[0].textContent = k;
     c.children[1].textContent = v;
-    if (k === "T / R") c.children[1].style.color = "var(--amber)";
+    if (k === "right / left") c.children[1].style.color = "var(--amber)";
     m.appendChild(c);
   });
   statusEl.textContent = "Solved in " + ((performance.now() - t0) / 1000).toFixed(2) + " s";
@@ -192,8 +195,8 @@ def presets_payload() -> list[dict[str, Any]]:
                 "title": p.title,
                 "subtitle": p.subtitle,
                 "k0": p.packet["kx0"],
-                "v0": p.params.get("v0", p.params.get("depth", 10.0)),
-                "slit_spacing": p.params.get("slit_spacing", p.params.get("arm", 4.0)),
+                "v0": p.params.get("v0", p.params.get("depth")),
+                "slit_spacing": p.params.get("slit_spacing", p.params.get("arm")),
                 "sigma": p.packet["sigma"],
                 "dt": p.dt,
                 "snapshot": p.snapshot,
@@ -205,17 +208,22 @@ def presets_payload() -> list[dict[str, Any]]:
 def _opt_float(q: dict[str, list[str]], key: str) -> float | None:
     if key not in q or q[key][0] == "":
         return None
-    return float(q[key][0])
+    value = float(q[key][0])
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be finite")
+    return value
 
 
 def render_studio_payload(q: dict[str, list[str]]) -> dict[str, Any]:
     key = q.get("preset", ["double-slit"])[0]
     p = get_preset(key)
     dt = _opt_float(q, "dt")
-    if dt is not None:
-        dt = min(max(dt, 0.0005), 0.02)
+    if dt is not None and not 0.0005 <= dt <= 0.02:
+        raise ValueError("Studio dt must lie between 0.0005 and 0.02")
     tf = _opt_float(q, "time")
-    until = p.snapshot * min(max(tf, 0.05), 3.0) if tf is not None else None
+    if tf is not None and not 0 <= tf <= 3:
+        raise ValueError("Studio time multiplier must lie between 0 and 3")
+    until = p.snapshot * tf if tf is not None else None
     run = simulate(
         p,
         until=until,
@@ -229,7 +237,7 @@ def render_studio_payload(q: dict[str, list[str]]) -> dict[str, Any]:
     img = render_frame(run, 960, 540)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    o = run.sim.observables()  # type: ignore[attr-defined]
+    o = run.sim.observables()
     return {
         "preset": key,
         "image_base64": base64.b64encode(buf.getvalue()).decode("ascii"),

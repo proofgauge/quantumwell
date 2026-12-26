@@ -57,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_physics_flags(pm)
     pm.add_argument("--json", action="store_true", dest="as_json")
 
+    pm.add_argument("--screen", action="store_true",
+                    help="Include strip dwell density (--json with double-slit or mach-zehnder).")
+
     ps = sub.add_parser("sheet", help="Render the 3x2 proof sheet of all 6 presets.")
     ps.add_argument("-o", "--output", default="docs/proof-sheet.png")
 
@@ -72,7 +75,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "measure" and args.screen and (
+        not args.as_json or PRESETS[args.preset].detector_x is None
+    ):
+        parser.error("--screen requires --json and a preset with a detector")
+    try:
+        return _run(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
 
     if args.command == "list":
         for p in list_presets():
@@ -89,15 +104,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "measure":
         run = simulate(args.preset, until=args.time, **_kw(args))
-        o = run.sim.observables()  # type: ignore[attr-defined]
-        payload = {"preset": args.preset, **o.as_dict(), "norm_plus_absorbed": o.norm + o.absorbed}
+        sim = run.sim
+        payload = {
+            "preset": args.preset,
+            "dt": sim.dt,
+            "steps": sim.steps,
+            **sim.observables().as_dict(),
+        }
+        if args.screen and run.detector is not None:
+            payload["screen"] = {
+                "x": run.preset.detector_x, "y": sim.grid.y.tolist(),
+                "dwell_density": run.detector.tolist(),
+                "dwell_time": float(run.detector.sum() * sim.grid.dy),
+            }
         if args.as_json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             print(f"Preset: {args.preset}")
             for k, v in payload.items():
-                if k != "preset":
-                    print(f"  {k:20s} {v:.6g}")
+                if k not in {"preset", "reflection", "transmission"}:
+                    value = "-" if v is None else f"{v:.6g}"
+                    print(f"  {k:20s} {value}")
         return 0
 
     if args.command == "sheet":
